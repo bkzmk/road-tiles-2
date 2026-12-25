@@ -18,7 +18,9 @@ per tile. None of them carry "geometry", so launchers older than the ground colo
 
 Railways at ground level are lines k E (w = gauge), railway bridges k V (w = deck width), driving lanes of car parks
 k L (w = width), all with "p":6. Car parks are areas k P with "p":6 (1e-6 degrees); "s":1 = bays along a street,
-"o" = p parallel, s perpendicular, d diagonal.
+"o" = p parallel, s perpendicular, d diagonal. Areas k I ("p":6) are traffic islands as mapped; a node with
+"traffic_calming":"island" is an island in the middle of the road whose outline is not mapped. Town signs with "est":"yes"
+are not mapped but follow from the speed limits, see towns.py; "in" = compass course into the town.
 
 Every tile is written gzip-compressed as tiles/<lat>/<lon>.json.gz without a build time, so the same map content gives
 the same bytes; sums/<lat>.json holds the first 16 hex digits of the SHA-256 of each file of that row.
@@ -35,6 +37,7 @@ import time
 from collections import defaultdict
 
 from dem import Terrain
+from towns import Towns, clean
 
 
 LAT_STEP = 0.02   # ~2.2 km
@@ -280,6 +283,8 @@ def _fine_line(osm_id, kind, width, points, tolerance):
 PARKING_ELSEWHERE = {"underground", "multi-storey", "rooftop", "sheds", "carports", "garage_boxes", "garage"}
 PARKING_MIN_M2 = 12.0
 PARKING_SIMPLIFY_M = 0.3
+ISLAND_MIN_M2 = 1.0
+ISLAND_SIMPLIFY_M = 0.12
 
 
 def parking_fields(tags):
@@ -296,6 +301,11 @@ def parking_fields(tags):
     return fields
 
 
+def is_traffic_island(tags):
+    return tags.get("area:highway") == "traffic_island" or tags.get("traffic_calming") == "island" \
+        or tags.get("landuse") == "traffic_island"
+
+
 def area_pieces(osm_id, kind, ring, fields=None):
     """Yield ((tile lat, tile lon), json) for one closed ring [(lat, lon), ...], simplified and clipped per tile."""
     if len(ring) < 4:
@@ -304,6 +314,7 @@ def area_pieces(osm_id, kind, ring, fields=None):
         ring = ring[:-1]
     kx = M_PER_DEG * math.cos(math.radians(ring[0][0]))
     smallest, tol = {"K": (BUILDING_MIN_M2, BUILDING_SIMPLIFY_M),
+                     "I": (ISLAND_MIN_M2, ISLAND_SIMPLIFY_M),
                      "P": (PARKING_MIN_M2, PARKING_SIMPLIFY_M)}.get(kind, (MIN_AREA_M2, SIMPLIFY_M))
     if _area_m2(ring, kx) < smallest:
         return
@@ -321,7 +332,7 @@ def area_pieces(osm_id, kind, ring, fields=None):
                           (la + 1) * LAT_STEP + EDGE, (lo + 1) * LON_STEP + EDGE)
             if len(piece) < 3 or _area_m2(piece, kx) < smallest:
                 continue
-            g = _encode(piece, 1e6 if kind == "P" else 1e5)
+            g = _encode(piece, 1e6 if kind in "PI" else 1e5)
             if len(g) >= 6:
                 record = {"type": "area", "id": osm_id, "k": kind, "g": g}
                 record.update(fields or {})
@@ -370,6 +381,8 @@ class Collector:
         self.ways = 0
         self.nodes = 0
         self.area_count = 0
+        self.towns = Towns()
+        self.blank_signs = []
 
     def area(self, a):
         if "building" in a.tags and a.tags.get("building") != "no":
@@ -380,7 +393,7 @@ class Collector:
                     self.building_count += 1
             return
         parking = parking_fields(a.tags)
-        kind = "P" if parking else area_kind(a.tags)
+        kind = "P" if parking else "I" if is_traffic_island(a.tags) else area_kind(a.tags)
         if not kind:
             return
         osm_id = a.orig_id()
@@ -389,7 +402,7 @@ class Collector:
             for inner in a.inner_rings(outer):
                 rings.append(("H", [(n.lat, n.lon) for n in inner if n.location.valid()]))
             for k, ring in rings:
-                for tile, text in area_pieces(osm_id, k, ring, parking if k == "P" else None):
+                for tile, text in area_pieces(osm_id, k, ring, parking if k == "P" else {"p": 6} if k == "I" else None):
                     self.areas[tile].append(text)
                     self.area_count += 1
 
@@ -406,6 +419,10 @@ class Collector:
             return
         kind = n.tags.get("highway")
         sign = n.tags.get("traffic_sign", "")
+        if n.tags.get("crossing:island") == "yes" or n.tags.get("crossing") == "island" \
+                or n.tags.get("traffic_calming") == "island":
+            lat, lon = round(n.location.lat, 6), round(n.location.lon, 6)
+            self._node(n.id, lat, lon, {"traffic_calming": "island"})
         extra = (n.tags.get("railway") == "level_crossing"                       # Bahnuebergang
                  or "city_limit" in sign or "DE:310" in sign or "DE:311" in sign  # Ortstafel
                  or (n.tags.get("place") in PLACES and "name" in n.tags)          # Ortsname
@@ -419,9 +436,51 @@ class Collector:
                 return
         lat, lon = round(n.location.lat, 6), round(n.location.lon, 6)
         tags = {k: n.tags[k] for k in NODE_TAGS if k in n.tags}
+        if "city_limit" in sign or "DE:310" in sign or "DE:311" in sign:
+            self.towns.signs.add((lat, lon))
+            if "name" not in tags:
+                self.blank_signs.append((n.id, lat, lon, tags))  # named when all places are known
+                return
+        elif n.tags.get("place") in PLACES and "name" in n.tags:
+            self.towns.places.add((lat, lon), (n.tags["place"], clean(n.tags["name"])))
+        self._node(n.id, lat, lon, tags)
+
+    def _node(self, osm_id, lat, lon, tags):
         self.tiles[tile_of(lat, lon)].append(json.dumps(
-            {"type": "node", "id": n.id, "lat": lat, "lon": lon, "tags": tags}, separators=(",", ":"), ensure_ascii=False))
+            {"type": "node", "id": osm_id, "lat": lat, "lon": lon, "tags": tags}, separators=(",", ":"), ensure_ascii=False))
         self.nodes += 1
+
+    def houses_near(self, p, radius):
+        """Number of buildings around a place (enough to tell a village from open country)."""
+        la, lo = tile_of(*p)
+        dlat, dlon = radius / M_PER_DEG * 1e5, radius / (M_PER_DEG * math.cos(math.radians(p[0]))) * 1e5
+        y, x, count = p[0] * 1e5, p[1] * 1e5, 0
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                if abs((la + i + .5) * LAT_STEP - p[0]) > LAT_STEP / 2 + .002 or abs((lo + j + .5) * LON_STEP - p[1]) > LON_STEP / 2 + .003:
+                    continue
+                for _, pts in self.buildings.get((la + i, lo + j), ()):
+                    if abs(pts[0][0] - y) < dlat and abs(pts[0][1] - x) < dlon:
+                        count += 1
+        return count
+
+    def finish_signs(self):
+        """Names for blank town signs, and the signs that are missing in the map."""
+        named = 0
+        for osm_id, lat, lon, tags in self.blank_signs:
+            name = self.towns.name((lat, lon))
+            if name:
+                tags["name"] = name
+                named += 1
+            self._node(osm_id, lat, lon, tags)
+        made = 0
+        for lat, lon, name, course in self.towns.estimated(self.houses_near):
+            tags = {"traffic_sign": "city_limit", "est": "yes", "in": str(course)}
+            if name:
+                tags["name"] = name
+            made += 1
+            self._node(-made, round(lat, 6), round(lon, 6), tags)
+        print(f"town signs: {len(self.blank_signs)} blank, {named} of them named, {made} added")
 
     def way(self, w):
         if "waterway" in w.tags or w.tags.get("natural") == "tree_row" or w.tags.get("barrier") in BARRIERS:
@@ -456,6 +515,7 @@ class Collector:
             points.append((round(node.location.lat, 6), round(node.location.lon, 6)))
         if len(points) < 2:
             return
+        self.towns.way(w, points)
         covered = set()
         for (a_lat, a_lon), (b_lat, b_lon) in zip(points, points[1:]):
             # sample long segments so a way crossing a tile without a node inside still lands in it
@@ -489,6 +549,7 @@ def main():
     handler = type("Handler", (Collector, osmium.SimpleHandler), {})
     c = handler()
     c.apply_file(source, locations=True, idx="flex_mem")
+    c.finish_signs()
     for tile, items in c.areas.items():
         c.tiles[tile].extend(items)
     for tile, items in c.lines.items():
